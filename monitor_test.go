@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -754,6 +756,47 @@ func TestPending(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestLoopPendingRetry checks that loop keeps re-checking on its own
+// while the KDC is unreachable, with no route events and well inside one
+// ticker interval, and stops once the tunnel goes down.
+func TestLoopPendingRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var up atomic.Bool
+		var checks atomic.Int32
+		up.Store(true)
+		m := &monitor{
+			iface: "tun-test0", kdc: deadAddr, log: discardLog(),
+			ifaceUp: func(string) bool { checks.Add(1); return up.Load() },
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			m.loop(ctx, make(chan struct{}))
+		}()
+
+		time.Sleep(4*pendingRetryInterval + time.Second)
+		synctest.Wait()
+		if n := checks.Load(); n < 5 {
+			t.Fatalf("%d checks in %s with no route events, want the startup check plus 4 retries",
+				n, 4*pendingRetryInterval+time.Second)
+		}
+
+		up.Store(false)
+		time.Sleep(pendingRetryInterval) // one more retry sees the tunnel down
+		synctest.Wait()
+		n := checks.Load()
+		time.Sleep(tickerInterval - 6*pendingRetryInterval) // stay short of the first tick
+		synctest.Wait()
+		if got := checks.Load(); got != n {
+			t.Errorf("%d checks after the tunnel went down, want the retries to stop", got-n)
+		}
+
+		cancel()
+		<-done
+	})
 }
 
 func TestKDCReachable(t *testing.T) {

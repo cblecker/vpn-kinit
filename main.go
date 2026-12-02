@@ -39,7 +39,7 @@ var krb5ConfPath = "/etc/krb5.conf"
 
 const (
 	tickerInterval       = 60 * time.Second // backstop for missed route events (e.g. across sleep/wake)
-	pendingRetryInterval = 5 * time.Second  // re-probe the KDC before an up-period's first kinit
+	pendingRetryInterval = 5 * time.Second  // re-probe the KDC before a round's first kinit
 	kinitTimeout         = 30 * time.Second
 	probeTimeout         = 3 * time.Second
 	klistTimeout         = 5 * time.Second
@@ -175,36 +175,8 @@ func run(ctx context.Context, cfg *config, log *slog.Logger) {
 	events := make(chan struct{}, 1) // capacity 1: bursts coalesce
 	go routeListen(ctx, events, log)
 
-	// Once the tunnel is up, route events dry up well before it carries
-	// traffic, so the wait for the KDC gets its own short retry timer
-	// rather than waiting up to a full tick.
-	var retry <-chan time.Time
-	check := func() {
-		m.evaluate(ctx)
-		retry = nil
-		if m.pending() {
-			retry = time.After(pendingRetryInterval)
-		}
-	}
-
 	log.Info("vpn-kinit started", "version", version, "interface", m.iface, "kinit", m.kinit)
-	check() // interface may already be up at startup
-
-	ticker := time.NewTicker(tickerInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			log.Info("shutting down")
-			return
-		case <-events:
-			check()
-		case <-ticker.C:
-			check()
-		case <-retry:
-			check()
-		}
-	}
+	m.loop(ctx, events)
 }
 
 // monitor holds the edge-detection state machine. All fields are only
@@ -316,9 +288,45 @@ func (m *monitor) evaluate(ctx context.Context) {
 	}
 }
 
-// pending reports whether the current up-period is still waiting for the
-// KDC to become reachable before its first kinit. Retries after a failed
-// kinit stay on the ticker, so the attempt cap keeps its time window.
+// loop feeds every trigger source into evaluate until ctx is cancelled.
+func (m *monitor) loop(ctx context.Context, events <-chan struct{}) {
+	// Once the tunnel is up, route events dry up well before it carries
+	// traffic, so the wait for the KDC gets its own short retry timer
+	// rather than waiting up to a full tick. The interval runs from the
+	// start of each check, so a slow probe doesn't stretch it.
+	var retry <-chan time.Time
+	check := func() {
+		start := time.Now()
+		m.evaluate(ctx)
+		retry = nil
+		if m.pending() {
+			retry = time.After(pendingRetryInterval - time.Since(start))
+		}
+	}
+
+	check() // interface may already be up at startup
+
+	ticker := time.NewTicker(tickerInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			m.log.Info("shutting down")
+			return
+		case <-events:
+			check()
+		case <-ticker.C:
+			check()
+		case <-retry:
+			check()
+		}
+	}
+}
+
+// pending reports whether the current round -- a reconnect, or a refresh
+// as the ticket nears expiry -- is still waiting for the KDC before its
+// first kinit attempt. Retries after a failed kinit stay on the ticker,
+// so the attempt cap keeps its time window.
 func (m *monitor) pending() bool {
 	return m.wasUp && !m.done && m.attempts == 0
 }
