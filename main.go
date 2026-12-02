@@ -38,13 +38,14 @@ var version = "dev"
 var krb5ConfPath = "/etc/krb5.conf"
 
 const (
-	tickerInterval = 60 * time.Second // backstop for missed route events (e.g. across sleep/wake)
-	kinitTimeout   = 30 * time.Second
-	probeTimeout   = 3 * time.Second
-	klistTimeout   = 5 * time.Second
-	notifyTimeout  = 5 * time.Second
-	maxAttempts    = 10 // kinit attempts per up-transition
-	kerberosPort   = "88"
+	tickerInterval       = 60 * time.Second // backstop for missed route events (e.g. across sleep/wake)
+	pendingRetryInterval = 5 * time.Second  // re-probe the KDC before an up-period's first kinit
+	kinitTimeout         = 30 * time.Second
+	probeTimeout         = 3 * time.Second
+	klistTimeout         = 5 * time.Second
+	notifyTimeout        = 5 * time.Second
+	maxAttempts          = 10 // kinit attempts per up-transition
+	kerberosPort         = "88"
 
 	// klistTimestamp is the timestamp layout in `klist --json` output,
 	// e.g. "20260810171651", taken as local time to match what plain
@@ -174,8 +175,20 @@ func run(ctx context.Context, cfg *config, log *slog.Logger) {
 	events := make(chan struct{}, 1) // capacity 1: bursts coalesce
 	go routeListen(ctx, events, log)
 
+	// Once the tunnel is up, route events dry up well before it carries
+	// traffic, so the wait for the KDC gets its own short retry timer
+	// rather than waiting up to a full tick.
+	var retry <-chan time.Time
+	check := func() {
+		m.evaluate(ctx)
+		retry = nil
+		if m.pending() {
+			retry = time.After(pendingRetryInterval)
+		}
+	}
+
 	log.Info("vpn-kinit started", "version", version, "interface", m.iface, "kinit", m.kinit)
-	m.evaluate(ctx) // interface may already be up at startup
+	check() // interface may already be up at startup
 
 	ticker := time.NewTicker(tickerInterval)
 	defer ticker.Stop()
@@ -185,9 +198,11 @@ func run(ctx context.Context, cfg *config, log *slog.Logger) {
 			log.Info("shutting down")
 			return
 		case <-events:
-			m.evaluate(ctx)
+			check()
 		case <-ticker.C:
-			m.evaluate(ctx)
+			check()
+		case <-retry:
+			check()
 		}
 	}
 }
@@ -270,8 +285,9 @@ func (m *monitor) up() bool {
 
 // evaluate runs the edge detection: it compares the interface's current
 // state against the last one seen and acts on the transition. Every
-// trigger source -- route event, ticker, startup -- funnels through here,
-// so it must be cheap and idempotent when nothing has changed.
+// trigger source -- route event, ticker, pending retry, startup --
+// funnels through here, so it must be cheap and idempotent when nothing
+// has changed.
 func (m *monitor) evaluate(ctx context.Context) {
 	up := m.up()
 	switch {
@@ -298,6 +314,13 @@ func (m *monitor) evaluate(ctx context.Context) {
 		m.expiresAt = time.Time{} // may go stale while down: force a klist re-read on the next up
 		m.log.Info("interface down", "interface", m.iface)
 	}
+}
+
+// pending reports whether the current up-period is still waiting for the
+// KDC to become reachable before its first kinit. Retries after a failed
+// kinit stay on the ticker, so the attempt cap keeps its time window.
+func (m *monitor) pending() bool {
+	return m.wasUp && !m.done && m.attempts == 0
 }
 
 // tryKinit runs kinit if the guards allow it, and records what the

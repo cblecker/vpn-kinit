@@ -719,6 +719,43 @@ func TestEvaluate(t *testing.T) {
 	})
 }
 
+// TestPending covers what keeps run's fast retry timer armed: an
+// up-period still waiting for the KDC before its first kinit.
+func TestPending(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name     string
+		up       bool
+		kdc      string
+		klistOut string
+		kinit    string
+		want     bool
+	}{
+		{name: "down", klistOut: noTicket, kinit: "exit 0"},
+		{name: "up behind an unreachable KDC", up: true, kdc: deadAddr, klistOut: noTicket, kinit: "exit 0", want: true},
+		{name: "up with a valid ticket", up: true, klistOut: klistJSON(stamp(0), stamp(10*time.Hour)), kinit: "exit 0"},
+		// Retries after a failure stay on the ticker, so the attempt cap
+		// isn't spent at cooldown pace.
+		{name: "up after a failed kinit", up: true, klistOut: noTicket, kinit: "exit 1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			kinit, _ := recorder(t, dir, "kinit", tt.kinit)
+			klist, _ := klistScript(t, dir, tt.klistOut)
+			m := &monitor{
+				iface: "tun-test0", kinit: kinit, klist: klist, kdc: tt.kdc,
+				refresh: time.Hour, log: discardLog(),
+				ifaceUp: func(string) bool { return tt.up },
+			}
+			m.evaluate(ctx)
+			if got := m.pending(); got != tt.want {
+				t.Errorf("pending() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestKDCReachable(t *testing.T) {
 	t.Run("a listening KDC is reachable", func(t *testing.T) {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
