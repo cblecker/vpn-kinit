@@ -469,8 +469,7 @@ func (m *monitor) ticketExpiry(ctx context.Context) (expires, issued time.Time, 
 	out, err := exec.CommandContext(cctx, m.klist, "--json").Output()
 	if err != nil {
 		var stderr []byte
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
+		if ee, ok := errors.AsType[*exec.ExitError](err); ok {
 			stderr = ee.Stderr
 		}
 		m.log.Debug("klist failed", "klist", m.klist, "err", err,
