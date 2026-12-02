@@ -126,9 +126,13 @@ Three trigger sources feed one edge-detecting state machine:
 
 On each trigger it checks whether the interface exists and is up. On a
 down→up transition it probes the KDC over TCP (port 88) and, once
-reachable, runs `kinit`. A failed kinit is retried on later triggers
-(at most 10 attempts per connect, rate-limited by `-cooldown`); failed
-KDC probes are free and never count as attempts. With refresh disabled
+reachable, runs `kinit`. Until the first kinit attempt of each round
+(a reconnect, or a refresh as the ticket nears expiry), it re-probes
+the KDC every 5 seconds rather than waiting for the ticker, since a
+tunnel often stops generating route events before it carries traffic.
+A failed kinit is retried on later triggers (at most 10 attempts per
+round, rate-limited by `-cooldown`); failed KDC probes are free and
+never count as attempts. With refresh disabled
 (`-refresh 0`), nothing runs again until the tunnel goes down and
 comes back up.
 

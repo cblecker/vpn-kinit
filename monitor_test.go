@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -716,6 +718,84 @@ func TestEvaluate(t *testing.T) {
 		if n := h.kinits(t); n != 1 {
 			t.Errorf("kinit ran %d times with refresh disabled, want 1", n)
 		}
+	})
+}
+
+// TestPending covers what keeps run's fast retry timer armed: an
+// up-period still waiting for the KDC before its first kinit.
+func TestPending(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name     string
+		up       bool
+		kdc      string
+		klistOut string
+		kinit    string
+		want     bool
+	}{
+		{name: "down", klistOut: noTicket, kinit: "exit 0"},
+		{name: "up behind an unreachable KDC", up: true, kdc: deadAddr, klistOut: noTicket, kinit: "exit 0", want: true},
+		{name: "up with a valid ticket", up: true, klistOut: klistJSON(stamp(0), stamp(10*time.Hour)), kinit: "exit 0"},
+		// Retries after a failure stay on the ticker, so the attempt cap
+		// isn't spent at cooldown pace.
+		{name: "up after a failed kinit", up: true, klistOut: noTicket, kinit: "exit 1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			kinit, _ := recorder(t, dir, "kinit", tt.kinit)
+			klist, _ := klistScript(t, dir, tt.klistOut)
+			m := &monitor{
+				iface: "tun-test0", kinit: kinit, klist: klist, kdc: tt.kdc,
+				refresh: time.Hour, log: discardLog(),
+				ifaceUp: func(string) bool { return tt.up },
+			}
+			m.evaluate(ctx)
+			if got := m.pending(); got != tt.want {
+				t.Errorf("pending() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestLoopPendingRetry checks that loop keeps re-checking on its own
+// while the KDC is unreachable, with no route events and well inside one
+// ticker interval, and stops once the tunnel goes down.
+func TestLoopPendingRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var up atomic.Bool
+		var checks atomic.Int32
+		up.Store(true)
+		m := &monitor{
+			iface: "tun-test0", kdc: deadAddr, log: discardLog(),
+			ifaceUp: func(string) bool { checks.Add(1); return up.Load() },
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			m.loop(ctx, make(chan struct{}))
+		}()
+
+		time.Sleep(4*pendingRetryInterval + time.Second)
+		synctest.Wait()
+		if n := checks.Load(); n < 5 {
+			t.Fatalf("%d checks in %s with no route events, want the startup check plus 4 retries",
+				n, 4*pendingRetryInterval+time.Second)
+		}
+
+		up.Store(false)
+		time.Sleep(pendingRetryInterval) // one more retry sees the tunnel down
+		synctest.Wait()
+		n := checks.Load()
+		time.Sleep(tickerInterval - 6*pendingRetryInterval) // stay short of the first tick
+		synctest.Wait()
+		if got := checks.Load(); got != n {
+			t.Errorf("%d checks after the tunnel went down, want the retries to stop", got-n)
+		}
+
+		cancel()
+		<-done
 	})
 }
 

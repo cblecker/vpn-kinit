@@ -38,13 +38,14 @@ var version = "dev"
 var krb5ConfPath = "/etc/krb5.conf"
 
 const (
-	tickerInterval = 60 * time.Second // backstop for missed route events (e.g. across sleep/wake)
-	kinitTimeout   = 30 * time.Second
-	probeTimeout   = 3 * time.Second
-	klistTimeout   = 5 * time.Second
-	notifyTimeout  = 5 * time.Second
-	maxAttempts    = 10 // kinit attempts per up-transition
-	kerberosPort   = "88"
+	tickerInterval       = 60 * time.Second // backstop for missed route events (e.g. across sleep/wake)
+	pendingRetryInterval = 5 * time.Second  // re-probe the KDC before a round's first kinit
+	kinitTimeout         = 30 * time.Second
+	probeTimeout         = 3 * time.Second
+	klistTimeout         = 5 * time.Second
+	notifyTimeout        = 5 * time.Second
+	maxAttempts          = 10 // kinit attempts per up-transition
+	kerberosPort         = "88"
 
 	// klistTimestamp is the timestamp layout in `klist --json` output,
 	// e.g. "20260810171651", taken as local time to match what plain
@@ -175,21 +176,7 @@ func run(ctx context.Context, cfg *config, log *slog.Logger) {
 	go routeListen(ctx, events, log)
 
 	log.Info("vpn-kinit started", "version", version, "interface", m.iface, "kinit", m.kinit)
-	m.evaluate(ctx) // interface may already be up at startup
-
-	ticker := time.NewTicker(tickerInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			log.Info("shutting down")
-			return
-		case <-events:
-			m.evaluate(ctx)
-		case <-ticker.C:
-			m.evaluate(ctx)
-		}
-	}
+	m.loop(ctx, events)
 }
 
 // monitor holds the edge-detection state machine. All fields are only
@@ -270,8 +257,9 @@ func (m *monitor) up() bool {
 
 // evaluate runs the edge detection: it compares the interface's current
 // state against the last one seen and acts on the transition. Every
-// trigger source -- route event, ticker, startup -- funnels through here,
-// so it must be cheap and idempotent when nothing has changed.
+// trigger source -- route event, ticker, pending retry, startup --
+// funnels through here, so it must be cheap and idempotent when nothing
+// has changed.
 func (m *monitor) evaluate(ctx context.Context) {
 	up := m.up()
 	switch {
@@ -298,6 +286,49 @@ func (m *monitor) evaluate(ctx context.Context) {
 		m.expiresAt = time.Time{} // may go stale while down: force a klist re-read on the next up
 		m.log.Info("interface down", "interface", m.iface)
 	}
+}
+
+// loop feeds every trigger source into evaluate until ctx is cancelled.
+func (m *monitor) loop(ctx context.Context, events <-chan struct{}) {
+	// Once the tunnel is up, route events dry up well before it carries
+	// traffic, so the wait for the KDC gets its own short retry timer
+	// rather than waiting up to a full tick. The interval runs from the
+	// start of each check, so a slow probe doesn't stretch it.
+	var retry <-chan time.Time
+	check := func() {
+		start := time.Now()
+		m.evaluate(ctx)
+		retry = nil
+		if m.pending() {
+			retry = time.After(pendingRetryInterval - time.Since(start))
+		}
+	}
+
+	check() // interface may already be up at startup
+
+	ticker := time.NewTicker(tickerInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			m.log.Info("shutting down")
+			return
+		case <-events:
+			check()
+		case <-ticker.C:
+			check()
+		case <-retry:
+			check()
+		}
+	}
+}
+
+// pending reports whether the current round -- a reconnect, or a refresh
+// as the ticket nears expiry -- is still waiting for the KDC before its
+// first kinit attempt. Retries after a failed kinit stay on the ticker,
+// so the attempt cap keeps its time window.
+func (m *monitor) pending() bool {
+	return m.wasUp && !m.done && m.attempts == 0
 }
 
 // tryKinit runs kinit if the guards allow it, and records what the
@@ -446,8 +477,7 @@ func (m *monitor) ticketExpiry(ctx context.Context) (expires, issued time.Time, 
 	out, err := exec.CommandContext(cctx, m.klist, "--json").Output()
 	if err != nil {
 		var stderr []byte
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
+		if ee, ok := errors.AsType[*exec.ExitError](err); ok {
 			stderr = ee.Stderr
 		}
 		m.log.Debug("klist failed", "klist", m.klist, "err", err,
